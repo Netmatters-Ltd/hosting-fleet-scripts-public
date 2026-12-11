@@ -237,9 +237,14 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-curl -fsS --proto '=https' --retry 3 --max-time 120 -X POST "$WEBHOOK_URL" -H "X-Fleet-Token: $FLEET_TOKEN" \
+if ! curl -fsS --proto '=https' --retry 3 --max-time 120 -X POST "$WEBHOOK_URL" -H "X-Fleet-Token: $FLEET_TOKEN" \
   -F "report=@$OUT;type=text/plain" \
   -F "hostname=$(hostname)" \
   -F "fqdn=$HOSTNAME_FQDN" \
-  -F "os_version=$OS_VERSION"
+  -F "os_version=$OS_VERSION"; then
+  echo "Report not sent." >&2
+  exit 1
+fi
 echo
+# install.sh sends a first report straight away until this exists
+date -u +%Y-%m-%dT%H:%M:%SZ > /netmatters/access/last-sent

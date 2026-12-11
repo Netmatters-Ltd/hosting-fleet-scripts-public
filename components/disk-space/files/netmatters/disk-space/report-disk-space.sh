@@ -39,7 +39,9 @@ source_desc=""
 add_path() {
   local p
   p="$(readlink -f -- "$1" 2>/dev/null || true)"
-  [ -n "$p" ] && [ -d "$p" ] && [ "$p" != "/" ] && paths+=("$p")
+  if [ -n "$p" ] && [ -d "$p" ] && [ "$p" != "/" ]; then
+    paths+=("$p")
+  fi
 }
 
 if [ -n "$DISK_PATHS" ]; then
@@ -52,7 +54,7 @@ elif [ -d /var/cpanel/users ]; then
   for f in /var/cpanel/users/*; do
     user="$(basename "$f")"
     [ "$user" = "system" ] && continue
-    home="$(getent passwd "$user" | cut -d: -f6)"
+    home="$(getent passwd "$user" | cut -d: -f6 || true)"  # orphaned account files have no passwd entry
     [ -n "$home" ] && add_path "$home"
   done
 elif [ -d /home/forge ]; then

@@ -1,0 +1,5 @@
+# On-demand request "site-php-versions": send which PHP version each nginx
+# site on this server runs to n8n now (site counts on the PHP Version Matrix),
+# rather than waiting for the twice-monthly run.
+# Read by nm-fleet-agent; see "On-demand requests" in the repository README.
+/netmatters/php-audit/report-site-php-versions-nginx.sh

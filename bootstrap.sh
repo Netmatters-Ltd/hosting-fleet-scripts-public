@@ -5,7 +5,13 @@
 # checks the download against both that and GitHub's.
 #
 # Usage (as root):
-#   bash bootstrap.sh [--token TOKEN] [--n8n URL] <release-number> <sha256-from-n8n-status-page>
+#   bash bootstrap.sh [--token TOKEN] [--n8n URL] [--new-server] <release-number> <sha256-from-n8n-status-page>
+#
+# --new-server is only for a server we've just built: it writes
+# FLEET_FIRST_INSTALLS=1, which lets the first release install what a new
+# server should have (dpkg-repack, KernelCare where sold). It only counts while
+# no release has installed yet and the server has been up less than 10 days.
+# Never use it on a server that's already in use.
 #
 # The token and n8n address can also come from FLEET_TOKEN and N8N_BASE. Any
 # that are missing are asked for. The token is never kept in this repository.
@@ -16,14 +22,15 @@ set -euo pipefail
 
 GITHUB_REPO="${GITHUB_REPO:-Netmatters-Ltd/hosting-fleet-scripts-public}"
 CONF=/netmatters/fleet-agent/fleet-agent.conf
-usage="Usage: bash bootstrap.sh [--token TOKEN] [--n8n URL] <release-number> <sha256-from-n8n-status-page>"
+usage="Usage: bash bootstrap.sh [--token TOKEN] [--n8n URL] [--new-server] <release-number> <sha256-from-n8n-status-page>"
 
-token="${FLEET_TOKEN:-}"; n8n="${N8N_BASE:-}"
+token="${FLEET_TOKEN:-}"; n8n="${N8N_BASE:-}"; new_server=0
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --token) token="${2:-}"; shift 2 ;;
     --n8n) n8n="${2:-}"; shift 2 ;;
+    --new-server) new_server=1; shift ;;
     -*) echo "$usage" >&2; exit 1 ;;
     *) args+=("$1"); shift ;;
   esac
@@ -68,6 +75,15 @@ if [ ! -f "$CONF" ]; then
   echo "Wrote $CONF. Add any per-server settings (see bootstrap.md) before the first release that needs them."
 else
   echo "Keeping existing $CONF"
+fi
+
+if [ "$new_server" = "1" ]; then
+  if [ -s /netmatters/fleet-agent/state/installed ]; then
+    echo "--new-server ignored: this server has already installed a release." >&2
+  elif ! grep -q '^FLEET_FIRST_INSTALLS=' "$CONF"; then
+    echo 'FLEET_FIRST_INSTALLS=1' >> "$CONF"
+    echo "New server: FLEET_FIRST_INSTALLS=1 added to $CONF (counts only for the first release, within 10 days of boot)"
+  fi
 fi
 
 ( cd "$agent/files" && tar -cf - . ) | tar -xf - -C / --no-same-owner --no-overwrite-dir --touch
