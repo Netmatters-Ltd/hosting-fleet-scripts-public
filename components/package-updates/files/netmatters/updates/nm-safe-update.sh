@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 # nm-safe-update.sh: upgrades one family of packages (PHP or nginx) on an
-# Ubuntu/Debian nginx server without breaking the websites on it.
+# Ubuntu/Debian nginx server without breaking the websites on it. PHP updates
+# also run where nginx isn't installed and nothing else serves on 80/443
+# (workers, cron, CLI only); there the PHP command line and PHP-FPM are
+# checked instead of sites.
 #
 #   1. Works out which installed packages in the family have an update, and
 #      simulates the upgrade. Refuses, changing nothing, if the package
 #      manager would install anything new, remove anything, or touch any
 #      package outside the family.
+#      The PHP family also takes in a fixed list of the libraries the
+#      sury/ondrej PHP repository replaces (SURY_LIBS: libxml2, libpcre2,
+#      libgd3, libzip, libonig, libsodium, libargon2, libbrotli,
+#      libmemcached and so on), but only where the waiting update is a sury
+#      build (its version contains "sury"). They're built for sury's PHP and
+#      Ubuntu's security updates can't reach them, so they move with PHP,
+#      checked and with a way back. Anything else, such as libssl from one of
+#      Ondrej's other repositories, is never taken: if a listed library needs
+#      it, the simulation refuses and nothing changes.
 #   2. Saves a copy of every package it will replace (apt cache, then the
 #      repository, then dpkg-repack). Refuses if it can't, so there is always
 #      a way back. Also saves /etc/nginx and /etc/php exactly as they are.
@@ -17,7 +29,8 @@
 #      noting which ones are healthy.
 #   4. Upgrades with automatic service restarts blocked, so the old processes
 #      keep serving. Tests the new config (nginx -t, php-fpmX.Y -t) and only
-#      then restarts: PHP-FPM gets a graceful reload, nginx a restart.
+#      then restarts: PHP-FPM gets a graceful reload, nginx a restart. For
+#      PHP, each /usr/bin/phpX.Y must also still run code.
 #   5. Requests every site again. If a healthy site now fails (5xx or no
 #      answer), a service is down, or any step fails, it reinstalls the saved
 #      packages, puts /etc/nginx and /etc/php back exactly as they were
@@ -26,12 +39,15 @@
 #      them again until someone has looked.
 #
 #   6. After any run that changed packages (an upgrade, or a rollback), sends
-#      the server's package list to n8n with the patch-versions report, so
-#      the asset data shows what's really installed. A failed report is
-#      logged but doesn't change the result.
+#      the patch-versions report (package list, CVE check page) and the
+#      php-versions report (PHP Version Matrix) to n8n, plus, after a PHP
+#      run, the PHP versions straight to the matrix ingest webhook, so the
+#      pages show what's really installed. A failed report is logged but
+#      doesn't change the result.
 #
-# Servers with Apache installed are refused: PHP may run through Apache
-# there, which this script neither restarts nor checks.
+# Servers with Apache running are refused: PHP may run through Apache
+# there, which this script neither restarts nor checks. Apache installed but
+# stopped is fine.
 #
 # Usage:
 #   nm-safe-update.sh --profile php|nginx [--dry-run] [--yes]
@@ -186,11 +202,21 @@ say "== nm-safe-update profile=$PROFILE dry_run=$DRY_RUN on $(hostname -f 2>/dev
 [ -d /usr/local/cpanel ] && stop "cPanel server. cPanel manages ea-php and its services itself; not supported yet."
 command -v apt-get >/dev/null 2>&1 || stop "Not an apt-based server."  # release-check: portable-ok (guard)
 command -v dpkg-query >/dev/null 2>&1 || stop "dpkg-query not found."  # release-check: portable-ok (Debian/Ubuntu only; applies.sh and the apt check above)
-command -v nginx >/dev/null 2>&1 || stop "nginx not found. This script is for nginx servers."
-# PHP may run through Apache (mod_php, or behind nginx), which this script
-# neither restarts nor checks
-if dpkg-query -W -f='${db:Status-Status}' apache2 2>/dev/null | grep -qx installed || systemctl is-active --quiet apache2; then  # release-check: portable-ok (Debian/Ubuntu only; applies.sh and the apt check above)
-  stop "Apache is installed. PHP may be served through Apache here, which this script doesn't handle yet."
+# PHP updates also run on servers without nginx (workers, cron, CLI only),
+# as long as no other web server is serving on 80/443 that this script can't
+# check. There, PHP itself is checked instead of sites.
+HAVE_NGINX=0; command -v nginx >/dev/null 2>&1 && HAVE_NGINX=1
+if [ "$HAVE_NGINX" = "0" ]; then
+  [ "$PROFILE" = php ] || stop "nginx not found."
+  web_listeners="$(ss -ltnp 2>/dev/null | awk 'NR > 1 && $4 ~ /:(80|443)$/ { print $4, $6 }')" \
+    || stop "Couldn't check for a web server on ports 80/443 (ss failed)."
+  [ -z "$web_listeners" ] || stop "No nginx, but something else is serving on port 80/443, which this script can't check: $(tr '\n' ' ' <<<"$web_listeners")"
+fi
+# PHP may run through a running Apache (mod_php, or behind nginx), which this
+# script neither restarts nor checks. Apache installed but stopped serves
+# nothing, so that's fine (policy-rc.d stops the upgrade starting it).
+if systemctl is-active --quiet apache2 || systemctl is-active --quiet httpd; then
+  stop "Apache is running. PHP may be served through Apache here, which this script doesn't handle yet."
 fi
 
 exec 7>/run/nm-safe-update.lock
@@ -212,6 +238,23 @@ while read -r pkg status; do
 done < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null)  # release-check: portable-ok (Debian/Ubuntu only; applies.sh and the apt check above)
 [ "${#family[@]}" -gt 0 ] || { say "No $PROFILE packages installed. Nothing to do."; exit 0; }
 
+# PHP: also sury's builds of the libraries PHP itself links against, where
+# the update waiting is a sury build. A fixed list, so a shared library such
+# as libssl or libc never moves with PHP. Names allow Ubuntu's suffixes
+# (libzip4t64, libmemcached11t64). Keep it in step with SURY_LIBS_RE in
+# n8n/code/updates-page.js and campaign-common.js.
+SURY_LIBS='^(libpcre2-[0-9a-z-]+|libpcre3|libxml2|libxslt1\.1|libexslt0|libgd3|libzip[0-9][0-9a-z]*|libonig[0-9][0-9a-z]*|libmemcached[0-9][0-9a-z]*|libmemcachedutil[0-9][0-9a-z]*|libhashkit[0-9][0-9a-z]*|libsodium[0-9][0-9a-z]*|libargon2-[0-9][0-9a-z]*|libbrotli[0-9][0-9a-z]*|libmaxminddb[0-9][0-9a-z]*|libmcrypt[0-9][0-9a-z]*)$'
+declare -A sury_lib=()
+if [ "$PROFILE" = php ]; then
+  while read -r pkg ver; do
+    [[ "$pkg" =~ $SURY_LIBS ]] || continue
+    [[ "$ver" == *sury* ]] || continue
+    sury_lib["$pkg"]=1; family+=("$pkg")
+  done < <(apt list --upgradable 2>/dev/null | awk -F'[/ ]' 'NF >= 3 { print $1, $3 }')  # release-check: portable-ok (Debian/Ubuntu only; applies.sh and the apt check above)
+  [ "${#sury_lib[@]}" -gt 0 ] && say "Including sury's library updates: ${!sury_lib[*]}"
+fi
+in_family() { [[ "$1" =~ $FAMILY ]] || [ -n "${sury_lib[$1]:-}" ]; }
+
 sim="$(apt-get -s -o Debug::NoLocking=1 install --only-upgrade "${family[@]}" 2>&1)" || stop "The upgrade simulation failed: $sim"  # release-check: portable-ok (simulation only, changes nothing)
 
 # Inst name [old] (new ...)   - an upgrade
@@ -225,7 +268,7 @@ while read -r kind name rest; do
     Inst)
       if [[ "$rest" =~ $UPGRADE_RE ]]; then
         old="${BASH_REMATCH[1]}" new="${BASH_REMATCH[2]}"
-        if [[ "$name" =~ $FAMILY ]]; then
+        if in_family "$name"; then
           upg_names+=("$name"); upg_old+=("$old"); upg_new+=("$new")
         else
           problems+=("would also upgrade $name ($old -> $new), which isn't a $PROFILE package")
@@ -262,21 +305,44 @@ done
 if [ "${#fpm_services[@]}" -gt 0 ]; then
   mapfile -t fpm_services < <(printf '%s\n' "${fpm_services[@]}" | sort -u)
 fi
-nginx_active=0; systemctl is-active --quiet nginx && nginx_active=1
-say "Running before: nginx=$([ $nginx_active = 1 ] && echo active || echo inactive) php-fpm=${fpm_services[*]:-none}"
-[ "$nginx_active" = "1" ] || stop "nginx isn't running before the upgrade; fix that first."
+if [ "$HAVE_NGINX" = "1" ]; then
+  nginx_active=0; systemctl is-active --quiet nginx && nginx_active=1
+  say "Running before: nginx=$([ $nginx_active = 1 ] && echo active || echo inactive) php-fpm=${fpm_services[*]:-none}"
+  [ "$nginx_active" = "1" ] || stop "nginx isn't running before the upgrade; fix that first."
+else
+  say "Running before: nginx=not installed php-fpm=${fpm_services[*]:-none}"
+fi
 
 # php8.2-fpm -> /usr/sbin/php-fpm8.2
 fpm_binary() { local v="${1#php}"; v="${v%-fpm}"; echo "/usr/sbin/php-fpm$v"; }
 
+# Each PHP command line (/usr/bin/phpX.Y) must still start and run code;
+# cron jobs and queue workers use it even where nginx serves the sites
+php_cli_ok() {
+  local b bn out ok=0
+  for b in /usr/bin/php[0-9]*.[0-9]*; do
+    [ -x "$b" ] || continue
+    bn="$(basename "$b")"
+    [[ "$bn" =~ ^php[0-9]+\.[0-9]+$ ]] || continue
+    out="$(timeout 30 "$b" -r 'echo "nm-php-ok";' 2>&1)"
+    if [[ "$out" != *nm-php-ok* ]]; then
+      say "$b FAILED to run:"; printf '%s\n' "$out" | head -n 10 | sed 's/^/    /'; ok=1
+    fi
+  done
+  return $ok
+}
+
 config_tests() {
   local ok=0 svc bin
-  nginx -t >/dev/null 2>&1 || { say "nginx -t FAILED:"; nginx -t 2>&1 | sed 's/^/    /'; ok=1; }
+  if [ "$HAVE_NGINX" = "1" ]; then
+    nginx -t >/dev/null 2>&1 || { say "nginx -t FAILED:"; nginx -t 2>&1 | sed 's/^/    /'; ok=1; }
+  fi
   for svc in "${fpm_services[@]+"${fpm_services[@]}"}"; do
     bin="$(fpm_binary "$svc")"
     [ -x "$bin" ] || continue
     "$bin" -t >/dev/null 2>&1 || { say "$bin -t FAILED:"; "$bin" -t 2>&1 | sed 's/^/    /'; ok=1; }
   done
+  if [ "$PROFILE" = php ]; then php_cli_ok || ok=1; fi
   return $ok
 }
 config_tests || stop "The current config already fails its test; fix that before upgrading."
@@ -287,38 +353,85 @@ config_tests || stop "The current config already fails its test; fix that before
 # First name of each server_name in nginx's full config, skipping catch-alls,
 # wildcards, regexes and IP addresses
 sites=()
-while read -r n; do
+[ "$HAVE_NGINX" = "1" ] && while read -r n; do
   sites+=("$n")
 done < <(nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -oE '(^|[[:space:];{])server_name[[:space:]]+[^;[:space:]]+' | awk '{ print $NF }' |
          grep -Ev '^(_|localhost|default|\*.*|~.*|.*\*|[0-9.]+|\[.*\])$' | sort -u | head -n "$MAX_SITES")
 
-# Prints "<scheme> <http code>" for a site, asking nginx on this server
-# directly. A unique query string and no-cache headers keep page caches
-# (nginx FastCGI cache, WordPress cache files) from answering for PHP.
+# Addresses nginx might answer on: loopback first, then any address named
+# in a listen directive (nginx bound to a public IP doesn't answer on
+# 127.0.0.1), then the server's own addresses. Where nginx listens with
+# proxy_protocol (behind a load balancer) it drops any request that doesn't
+# start with a PROXY header, so each address is also tried with one
+# (curl --haproxy-protocol, curl 7.60+). An entry is "<address>" or
+# "<address>|pp".
+probe_addrs=()
+add_addr() { [[ " ${probe_addrs[*]} " != *" $1 "* ]] && probe_addrs+=("$1"); return 0; }
+nginx_conf=""
+[ "$HAVE_NGINX" = "1" ] && nginx_conf="$(nginx -T 2>/dev/null | grep -v '^[[:space:]]*#')"
+uses_pp=0
+grep -qE '(^|[[:space:];{])listen[[:space:]][^;]*proxy_protocol' <<<"$nginx_conf" && uses_pp=1
+while read -r a; do
+  [ -n "$a" ] || continue
+  add_addr "$a"
+  [ "$uses_pp" = 1 ] && add_addr "$a|pp"
+done < <( { echo 127.0.0.1
+          grep -oE '(^|[[:space:];{])listen[[:space:]]+(\[[0-9a-fA-F:]+\]|[0-9]+(\.[0-9]+){3}):[0-9]+' <<<"$nginx_conf" | awk '{ print $NF }' | sed -E 's/:[0-9]+$//'
+          hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$'; } | grep -Ev '^(0\.0\.0\.0|\[::\])$')
+
+# Prints "<scheme> <http code> <address>" for a site, asking nginx on this
+# server directly. A unique query string and no-cache headers keep page
+# caches (nginx FastCGI cache, WordPress cache files) from answering for PHP.
+# With no address given, it tries each of probe_addrs until one answers.
 probe() {
-  local n="$1" scheme="${2:-}" code q
+  local n="$1" scheme="${2:-}" want="${3:-}" code q entry a out conn rc
   q="nm_check=$(date +%s)$RANDOM"
-  local -a nocache=(-H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
-  if [ -z "$scheme" ] || [ "$scheme" = https ]; then
-    code="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 10 "${nocache[@]}" --resolve "$n:443:127.0.0.1" "https://$n/?$q" 2>/dev/null)"
-    if [ "$scheme" = https ] || [ "${code:-000}" != "000" ]; then echo "https ${code:-000}"; return; fi
-  fi
-  code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 10 "${nocache[@]}" --resolve "$n:80:127.0.0.1" "http://$n/?$q" 2>/dev/null)"
-  echo "http ${code:-000}"
+  local -a nocache=(-H 'Cache-Control: no-cache' -H 'Pragma: no-cache') addrs pp
+  if [ -n "$want" ]; then addrs=("$want"); else addrs=("${probe_addrs[@]}"); fi
+  for entry in "${addrs[@]}"; do
+    a="${entry%|pp}"; pp=()
+    [ "$entry" != "$a" ] && pp=(--haproxy-protocol)
+    if [ -z "$scheme" ] || [ "$scheme" = https ]; then
+      out="$(curl -sk -o /dev/null -w '%{http_code} %{time_connect}' --connect-timeout 3 --max-time 10 "${pp[@]+"${pp[@]}"}" "${nocache[@]}" --resolve "$n:443:$a" "https://$n/?$q" 2>/dev/null)"
+      read -r code conn <<<"$out"
+      if [ "$scheme" = https ] || [ "${code:-000}" != "000" ]; then
+        if [ "${code:-000}" != "000" ] || [ -n "$want" ]; then echo "https ${code:-000} $entry"; return; fi
+        continue
+      fi
+    fi
+    out="$(curl -s -o /dev/null -w '%{http_code} %{time_connect}' --connect-timeout 3 --max-time 10 "${pp[@]+"${pp[@]}"}" "${nocache[@]}" --resolve "$n:80:$a" "http://$n/?$q" 2>/dev/null)"; rc=$?
+    read -r code conn <<<"$out"
+    if [ "${code:-000}" != "000" ] || [ -n "$want" ]; then echo "http ${code:-000} $entry"; return; fi
+    # Connected, then timed out (curl 28) with no answer: the site is
+    # hanging rather than on another address, so don't spend another 10s on
+    # each of the others. A dropped connection (proxy_protocol) is fast and
+    # carries on to the next try.
+    if [ "$rc" = 28 ] && [[ "${conn:-0}" =~ [1-9] ]]; then break; fi
+  done
+  echo "${scheme:-http} 000 -"
 }
 is_up() { [[ "$1" =~ ^[1-4][0-9][0-9]$ ]]; }
 
-check_names=() check_scheme=() check_before=()
+check_names=() check_scheme=() check_before=() check_addr=()
 for n in "${sites[@]+"${sites[@]}"}"; do
-  read -r scheme code < <(probe "$n")
+  read -r scheme code addr < <(probe "$n")
   if is_up "$code"; then
-    check_names+=("$n"); check_scheme+=("$scheme"); check_before+=("$code")
+    check_names+=("$n"); check_scheme+=("$scheme"); check_before+=("$code"); check_addr+=("$addr")
+    # Sites on one server share a listener: try what worked first next time
+    if [ "${probe_addrs[0]}" != "$addr" ]; then
+      rest=(); for a in "${probe_addrs[@]}"; do [ "$a" != "$addr" ] && rest+=("$a"); done
+      probe_addrs=("$addr" "${rest[@]+"${rest[@]}"}")
+    fi
   else
-    say "    not checked: $n ($scheme $code before the upgrade)"
+    say "    not checked: $n ($scheme $code before the upgrade, tried ${probe_addrs[*]})"
   fi
 done
-say "Sites healthy before: ${#check_names[@]} of ${#sites[@]} found"
-if [ "${#check_names[@]}" -eq 0 ] && [ "$ALLOW_UNCHECKED" = "0" ]; then
+if [ "$HAVE_NGINX" = "0" ]; then
+  say "No web server here, so no sites to check; PHP-FPM and the PHP command line are checked instead"
+else
+  say "Sites healthy before: ${#check_names[@]} of ${#sites[@]} found"
+fi
+if [ "$HAVE_NGINX" = "1" ] && [ "${#check_names[@]}" -eq 0 ] && [ "$ALLOW_UNCHECKED" = "0" ]; then
   stop "No site could be checked, so a broken site wouldn't be noticed. Use --allow-unchecked to carry on anyway."
 fi
 
@@ -416,14 +529,18 @@ restart_services() {
     # Reload re-executes the PHP-FPM master gracefully: running requests finish
     systemctl reload "$svc" || systemctl restart "$svc" || { say "Couldn't reload or restart $svc"; ok=1; }  # release-check: destructive-ok (graceful reload of PHP-FPM after its config test passed)
   done
-  if [ "$1" = "with-nginx" ]; then
+  if [ "$HAVE_NGINX" = "0" ]; then
+    :  # nothing to restart besides PHP-FPM
+  elif [ "$1" = "with-nginx" ]; then
     # A new nginx binary or module only loads on a restart
     systemctl restart nginx || { say "Couldn't restart nginx"; ok=1; }  # release-check: destructive-ok (nginx restart after nginx -t passed)
   else
     systemctl reload nginx || ok=1
   fi
   sleep 3
-  systemctl is-active --quiet nginx || { say "nginx isn't running"; ok=1; }
+  if [ "$HAVE_NGINX" = "1" ]; then
+    systemctl is-active --quiet nginx || { say "nginx isn't running"; ok=1; }
+  fi
   for svc in "${fpm_services[@]+"${fpm_services[@]}"}"; do
     systemctl is-active --quiet "$svc" || { say "$svc isn't running"; ok=1; }
   done
@@ -437,7 +554,7 @@ site_checks() {
   local i code scheme bad=0 tries
   for i in "${!check_names[@]}"; do
     for tries in 1 2 3; do
-      read -r scheme code < <(probe "${check_names[$i]}" "${check_scheme[$i]}")
+      read -r scheme code _ < <(probe "${check_names[$i]}" "${check_scheme[$i]}" "${check_addr[$i]}")
       is_up "$code" && break
       sleep 3
     done
@@ -503,20 +620,88 @@ rollback() {
   return 0
 }
 
-# Sends the package list to n8n (the fleet's patch-versions report). Never
-# changes the result of the run.
+# Sends what's now installed to n8n, so the pages show it straight away
+# rather than after the next daily run:
+#   - patch-versions (package list, used by the CVE check page)
+#   - php-versions (PHP versions, compiled dates and FPM restarts, used by the
+#     PHP Version Matrix)
+#   - after a PHP run, the PHP versions straight to the matrix ingest webhook
+# A missing or failed report is logged but never changes the result of the run.
 PATCH_REPORT=/netmatters/patches/report-patch-versions.sh
-report_patches() {
-  if [ ! -x "$PATCH_REPORT" ]; then
-    say "Patch report not sent: $PATCH_REPORT isn't installed (fleet agent release 3 or later)"
+PHP_REPORT=/netmatters/php-audit/report-php-versions.sh
+send_report() {
+  local name="$1" script="$2"
+  if [ ! -x "$script" ]; then
+    say "$name report not sent: $script isn't installed"
     return 0
   fi
-  say "Sending the updated package list (patch-versions report)"
-  if as_pkg timeout 300 "$PATCH_REPORT" >/dev/null 2>&1; then
-    say "Patch report sent"
+  say "Sending the $name report"
+  if as_pkg timeout 300 "$script" >/dev/null 2>&1; then
+    say "$name report sent"
   else
-    say "WARNING: the patch report didn't send; the asset data will catch up at the next daily run"
+    say "WARNING: the $name report didn't send; it will catch up at the next daily run"
   fi
+  return 0
+}
+# After a PHP run, also posts the PHP versions straight to the matrix's
+# ingest webhook (the same data as the PHP Version Matrix one-liner), so this
+# works even where the php-versions component isn't installed. It sends every
+# PHP on the server (Ubuntu phpX.Y, cPanel ea-php, CloudLinux alt-php), as
+# the matrix drops any version a report leaves out.
+PHP_INGEST_URL=https://platform.netmatters.co.uk/webhook/hosting-php-version-ingest
+send_php_ingest() {
+  local h b bn p json
+  local -a e=()
+  fpm_ts() {
+    local u
+    for u in "$@"; do
+      if systemctl is-enabled "$u" >/dev/null 2>&1; then
+        systemctl show "$u" --property=ActiveEnterTimestamp 2>/dev/null | cut -d= -f2-
+        return 0
+      fi
+    done
+  }
+  add_php() {
+    local bin="$1" pkg="$2" line ver blt fpm; shift 2
+    line="$("$bin" -v 2>/dev/null | head -1)"
+    ver="$(grep -oP '(?<=PHP )[0-9.]+' <<<"$line" || true)"
+    blt="$(grep -oP '(?<=built: )[^)]+' <<<"$line" || true)"
+    fpm="$(fpm_ts "$@")"
+    e+=("$(printf '{"version":"%s","compiled":"%s","fpm_restarted":"%s","package":"%s"}' "${ver:-unknown}" "${blt:-unknown}" "${fpm:-no fpm service found}" "$pkg")")
+  }
+  h="$(hostname -f 2>/dev/null || hostname)"
+  for b in /usr/bin/php[0-9]*.[0-9]*; do
+    [ -x "$b" ] || continue
+    bn="$(basename "$b")"
+    [[ "$bn" =~ ^php([0-9]+\.[0-9]+)$ ]] || continue
+    add_php "$b" "" "php${BASH_REMATCH[1]}-fpm"
+  done
+  for b in /opt/cpanel/ea-php*/root/usr/bin/php /opt/alt/php*/usr/bin/php; do
+    [ -x "$b" ] || continue
+    case "$b" in
+      /opt/cpanel/*)
+        p="$(sed -E 's#^/opt/cpanel/(ea-php[^/]+)/.*#\1#' <<<"$b")"
+        add_php "$b" "$p" "${p}-php-fpm" ;;
+      /opt/alt/*)
+        p="$(sed -E 's#^/opt/alt/(php[^/]+)/.*#\1#' <<<"$b")"
+        case "$p" in php-internal|*imunify*) continue ;; esac
+        add_php "$b" "$p" "alt-${p}-fpm" "alt-${p}-php-fpm" "${p}-php-fpm" ;;
+    esac
+  done
+  json="$(IFS=,; echo "${e[*]+"${e[*]}"}")"
+  say "Sending PHP versions to the PHP Version Matrix"
+  if curl -fsS --max-time 60 -o /dev/null -X POST "$PHP_INGEST_URL" -H "Content-Type: application/json" \
+       -d "{\"hostname\":\"$h\",\"php\":[$json]}" 2>/dev/null; then
+    say "PHP versions sent"
+  else
+    say "WARNING: the PHP versions didn't send; the matrix will catch up at the next daily run"
+  fi
+  return 0
+}
+report_patches() {
+  send_report patch-versions "$PATCH_REPORT"
+  send_report php-versions "$PHP_REPORT"
+  [ "$PROFILE" = php ] && send_php_ingest
   return 0
 }
 

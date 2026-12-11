@@ -17,6 +17,8 @@ less bootstrap.sh            # read it
  N8N_BASE=<n8n address> FLEET_TOKEN=<token> bash bootstrap.sh <release> <sha256-from-n8n-status-page>
 ```
 
+On a server we've just built, add `--new-server` so its first release also installs what a new server should have (dpkg-repack, KernelCare where sold). Leave it off for any server already in use: then nothing extra is installed automatically.
+
 Both values are in our password manager. Start the line with a space so the token stays out of shell history. `--token` and `--n8n` work too, and anything you leave out is asked for.
 
 The script:
@@ -38,7 +40,8 @@ Add these to `/netmatters/fleet-agent/fleet-agent.conf` as needed. Components do
 | `FLEET_SKIP_COMPONENTS` | Agent | `"disk-space lynis-audit"` to never apply those components here |
 | `FLEET_REQUESTS` | Agent | `0` to stop the agent asking n8n for on-demand requests (such as Refresh packages) on this server |
 | `DISK_PATHS` | `disk-space` | `"/block_storage/home/*"` to override folder discovery |
-| `KERNELCARE_KEY` | `kernelcare` | The KernelCare licence key. The component only applies where this is set |
+| `FLEET_FIRST_INSTALLS` | `new-server`, `kernelcare` | `1` on a server we've just built (`bootstrap.sh --new-server` writes it). Lets the first release install dpkg-repack, and KernelCare where sold. Only counts while no release has installed and the server has been up under 10 days. Never set it on a server already in use |
+| `KERNELCARE_KEY` | `kernelcare` | Optional. Without it, only a newly provisioned server (see `FLEET_FIRST_INSTALLS`) asks n8n and gets KernelCare where it has been sold in `hosting-cln-services`. Any other server only gets it when this is set by hand |
 | `NETDATA_CLAIM_TOKEN`, `NETDATA_CLAIM_ROOMS` | `netdata` | Netdata Cloud claim token and room ID. The component only applies where both are set |
 | `NETDATA_CLAIM_URL` | `netdata` | Optional, defaults to `https://app.netdata.cloud` |
 | `ACRONIS_TOKEN` | `acronis` | Registration token from the customer's own Acronis tenant. The component only applies where this is set, so only add it once backup has been sold for the server |

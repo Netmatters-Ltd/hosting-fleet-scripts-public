@@ -1,4 +1,4 @@
 {
-  "release": 6,
-  "notes": "Update script management for PHP and nginx"
+  "release": 7,
+  "notes": "Safer PHP and nginx updates (fixed sury library list, site checks behind proxy_protocol), first installs only on newly built servers, Refresh PHP requests"
 }

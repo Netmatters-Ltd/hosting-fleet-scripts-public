@@ -1,0 +1,5 @@
+# On-demand request "php-versions": send this server's installed PHP versions
+# (compiled dates, FPM restarts) to n8n now for the PHP Version Matrix, rather
+# than waiting for the daily run.
+# Read by nm-fleet-agent; see "On-demand requests" in the repository README.
+/netmatters/php-audit/report-php-versions.sh
