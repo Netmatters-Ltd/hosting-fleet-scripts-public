@@ -1,0 +1,2 @@
+# Weekly: backups older than the retention period, for procedure 20505 (see nm-run)
+0 3 * * * root /netmatters/fleet-agent/bin/nm-run --name backup-age --weekly --spread 14400 -- /netmatters/backup-age/report-backup-age.sh

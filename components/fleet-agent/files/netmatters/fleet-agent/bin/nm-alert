@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# nm-alert: reports the result of a check to n8n, which raises, updates or
+# just logs an Admin task for it. Any component's check can call it, so a
+# new alert needs only its check script here and an entry in the CHECKS list
+# in n8n (n8n/code/fleet-alert.js). Checks n8n doesn't know yet still raise a
+# task, on the fallback procedure, so nothing is lost.
+#
+# Usage:
+#   nm-alert --check NAME --status alert|ok --summary TEXT
+#            [--details TEXT | --details-file FILE] [--dry-run]
+#
+#   --check     lower case letters, digits and dashes, e.g. backup-age
+#   --status    alert: something needs a person (raises or updates the task)
+#               ok:    checked and fine (logged only)
+#   --summary   one line, shown in the task and the check log
+#   --details   more text for the task, such as a file list (first 8000
+#               characters are sent)
+#   --dry-run   print what would be sent instead of sending it
+#
+# N8N_BASE and FLEET_TOKEN come from /netmatters/fleet-agent/fleet-agent.conf.
+# Posts to $N8N_BASE/webhook/hosting-fleet-alert.
+
+set -uo pipefail
+
+check="" status="" summary="" details="" dry=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) check="${2:-}"; shift 2 ;;
+    --status) status="${2:-}"; shift 2 ;;
+    --summary) summary="${2:-}"; shift 2 ;;
+    --details) details="${2:-}"; shift 2 ;;
+    --details-file) details="$(cat -- "${2:-}" 2>/dev/null || true)"; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    *) echo "nm-alert: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[[ "$check" =~ ^[a-z0-9-]+$ ]] || { echo "nm-alert: --check must be lower case letters, digits and dashes" >&2; exit 2; }
+[ "$status" = "alert" ] || [ "$status" = "ok" ] || { echo "nm-alert: --status must be alert or ok" >&2; exit 2; }
+[ -n "$summary" ] || { echo "nm-alert: --summary is needed" >&2; exit 2; }
+details="${details:0:8000}"
+
+CONF="${FLEET_CONF:-/netmatters/fleet-agent/fleet-agent.conf}"
+if [ -r "$CONF" ]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+elif [ "$dry" = "0" ]; then
+  echo "nm-alert: $CONF not found" >&2; exit 1
+fi
+WEBHOOK_URL="${N8N_BASE:-}"; WEBHOOK_URL="${WEBHOOK_URL%/}/webhook/hosting-fleet-alert"
+host="$(hostname)"; fqdn="$(hostname -f 2>/dev/null || hostname)"
+
+if [ "$dry" = "1" ]; then
+  printf 'Host:    %s (%s)\nCheck:   %s\nStatus:  %s\nSummary: %s\nWould POST to: %s\n' "$host" "$fqdn" "$check" "$status" "$summary" "$WEBHOOK_URL"
+  [ -n "$details" ] && printf -- '--- details ---\n%s\n' "$details"
+  exit 0
+fi
+
+curl -fsS --proto '=https' --retry 3 --max-time 60 -X POST "$WEBHOOK_URL" -H "X-Fleet-Token: ${FLEET_TOKEN:-}" \
+  --data-urlencode "hostname=$host" \
+  --data-urlencode "fqdn=$fqdn" \
+  --data-urlencode "check=$check" \
+  --data-urlencode "status=$status" \
+  --data-urlencode "summary=$summary" \
+  --data-urlencode "details=$details" >/dev/null || { echo "nm-alert: could not post to n8n" >&2; exit 1; }
+echo "nm-alert: $check $status: $summary"

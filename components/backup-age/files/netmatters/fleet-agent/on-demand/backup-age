@@ -1,0 +1,4 @@
+# On-demand request "backup-age": check for backups past the retention period
+# now, rather than waiting for the weekly run.
+# Read by nm-fleet-agent; see "On-demand requests" in the repository README.
+/netmatters/backup-age/report-backup-age.sh
