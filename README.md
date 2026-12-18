@@ -63,6 +63,22 @@ The agent runs it directly (never through a shell), only if root alone can chang
 
 To offer a new request, add the definition to a component, release it, and add the name and button label to `REQUESTS` in the Status page code (`n8n/code/status-request.js` and `status-page.js`). `nm-fleet-agent --status` lists the requests a server can run.
 
+## Alerts
+
+`nm-alert` (in `/netmatters/fleet-agent/bin`, on every server) reports the result of a check to n8n, which raises or updates an Admin task when something needs a person:
+
+```
+nm-alert --check backup-age --status alert --summary "30 backup files older than 90 days" --details-file /path/to/list
+nm-alert --check backup-age --status ok --summary "No backup files older than 90 days"
+```
+
+To add a check:
+
+1. Add a component with the check script and a `cron/` file that runs it through `nm-run`. The script decides `alert` or `ok` and calls `nm-alert`. `components/backup-age` is the example.
+2. Add the check name to `CHECKS` in `n8n/code/fleet-alert.js` with its procedure, then rebuild and re-import `Hosting - Fleet - Alerts`. Until then its alerts still raise a task, on the general procedure.
+
+Report `ok` as well as `alert`, so each run is logged. A check that keeps alerting updates its one open task rather than raising new ones.
+
 ## Making a release
 
 ```bash

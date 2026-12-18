@@ -6,13 +6,14 @@ set -euo pipefail
 root="${APPLY_ROOT:-/}"; root="${root%/}"
 
 bin="$root/netmatters/fleet-agent/bin"
-chmod 0755 "$bin/nm-fleet-agent" "$bin/nm-run"
+chmod 0755 "$bin/nm-fleet-agent" "$bin/nm-run" "$bin/nm-alert"
 chmod 0644 "$root/etc/systemd/system/nm-fleet-agent.service" "$root/etc/systemd/system/nm-fleet-agent.timer"
 mkdir -p "$root/netmatters/logs"
 # Keep the commands on root's PATH
 mkdir -p "$root/usr/local/sbin"
 ln -sfn /netmatters/fleet-agent/bin/nm-fleet-agent "$root/usr/local/sbin/nm-fleet-agent"
 ln -sfn /netmatters/fleet-agent/bin/nm-run "$root/usr/local/sbin/nm-run"
+ln -sfn /netmatters/fleet-agent/bin/nm-alert "$root/usr/local/sbin/nm-alert"
 
 [ "${FLEET_TEST:-0}" = "1" ] && exit 0
 

@@ -1,4 +1,4 @@
 {
-  "release": 7,
-  "notes": "Safer PHP and nginx updates (fixed sury library list, site checks behind proxy_protocol), first installs only on newly built servers, Refresh PHP requests"
+  "release": 8,
+  "notes": "nm-alert: one way for any check to raise an Admin task through n8n; backup-age check (weekly, backups past 90 days, procedure 20505) replacing the old notify.pl crontab line"
 }
