@@ -1,4 +1,4 @@
 {
-  "release": 8,
-  "notes": "nm-alert: one way for any check to raise an Admin task through n8n; backup-age check (weekly, backups past 90 days, procedure 20505) replacing the old notify.pl crontab line"
+  "release": 9,
+  "notes": "PHP safe update: libpcre3's sibling packages (libpcre3-dev, libpcre16-3, libpcre32-3, libpcrecpp0v5) move with PHP; new packages an update needs are allowed when they come from Ubuntu's or Debian's own archive"
 }

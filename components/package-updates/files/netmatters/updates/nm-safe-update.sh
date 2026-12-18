@@ -7,8 +7,11 @@
 #
 #   1. Works out which installed packages in the family have an update, and
 #      simulates the upgrade. Refuses, changing nothing, if the package
-#      manager would install anything new, remove anything, or touch any
-#      package outside the family.
+#      manager would remove anything or touch any package outside the
+#      family. New packages the upgrade needs are allowed only when they come
+#      from the distribution's own archive (Ubuntu or Debian), as installing
+#      them changes nothing already there; one from sury or anywhere else
+#      refuses. A rollback leaves them installed.
 #      The PHP family also takes in a fixed list of the libraries the
 #      sury/ondrej PHP repository replaces (SURY_LIBS: libxml2, libpcre2,
 #      libgd3, libzip, libonig, libsodium, libargon2, libbrotli,
@@ -243,7 +246,7 @@ done < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null)  # rel
 # as libssl or libc never moves with PHP. Names allow Ubuntu's suffixes
 # (libzip4t64, libmemcached11t64). Keep it in step with SURY_LIBS_RE in
 # n8n/code/updates-page.js and campaign-common.js.
-SURY_LIBS='^(libpcre2-[0-9a-z-]+|libpcre3|libxml2|libxslt1\.1|libexslt0|libgd3|libzip[0-9][0-9a-z]*|libonig[0-9][0-9a-z]*|libmemcached[0-9][0-9a-z]*|libmemcachedutil[0-9][0-9a-z]*|libhashkit[0-9][0-9a-z]*|libsodium[0-9][0-9a-z]*|libargon2-[0-9][0-9a-z]*|libbrotli[0-9][0-9a-z]*|libmaxminddb[0-9][0-9a-z]*|libmcrypt[0-9][0-9a-z]*)$'
+SURY_LIBS='^(libpcre2-[0-9a-z-]+|libpcre3|libpcre3-dev|libpcre16-3|libpcre32-3|libpcrecpp0v5|libxml2|libxslt1\.1|libexslt0|libgd3|libzip[0-9][0-9a-z]*|libonig[0-9][0-9a-z]*|libmemcached[0-9][0-9a-z]*|libmemcachedutil[0-9][0-9a-z]*|libhashkit[0-9][0-9a-z]*|libsodium[0-9][0-9a-z]*|libargon2-[0-9][0-9a-z]*|libbrotli[0-9][0-9a-z]*|libmaxminddb[0-9][0-9a-z]*|libmcrypt[0-9][0-9a-z]*)$'
 declare -A sury_lib=()
 if [ "$PROFILE" = php ]; then
   while read -r pkg ver; do
@@ -260,9 +263,22 @@ sim="$(apt-get -s -o Debug::NoLocking=1 install --only-upgrade "${family[@]}" 2>
 # Inst name [old] (new ...)   - an upgrade
 # Inst name (new ...)         - a new package
 # Remv name [old]             - a removal
-upg_names=() upg_old=() upg_new=() problems=()
+upg_names=() upg_old=() upg_new=() new_names=() new_vers=() problems=()
 # In a variable: bash misreads this pattern written inline after =~
 UPGRADE_RE='^\[([^]]+)\] \(([^ ]+)'
+# A new package: (version Origin:Release/archive[, ...] [arch])
+NEW_RE='^\(([^ ]+) (.+) \[[^]]*\]\)'
+DISTRO_RE='^(Ubuntu|Debian|Debian-Security):'
+# True when every origin apt names is the distribution's own archive
+distro_only() {
+  local o list
+  IFS=',' read -r -a list <<< "$1"
+  [ "${#list[@]}" -gt 0 ] || return 1
+  for o in "${list[@]}"; do
+    o="${o# }"
+    [[ "$o" =~ $DISTRO_RE ]] || return 1
+  done
+}
 while read -r kind name rest; do
   case "$kind" in
     Inst)
@@ -273,8 +289,10 @@ while read -r kind name rest; do
         else
           problems+=("would also upgrade $name ($old -> $new), which isn't a $PROFILE package")
         fi
+      elif [[ "$rest" =~ $NEW_RE ]] && new_ver="${BASH_REMATCH[1]}" && [[ "$new_ver" != *sury* ]] && distro_only "${BASH_REMATCH[2]}"; then
+        new_names+=("$name"); new_vers+=("$new_ver")
       else
-        problems+=("would install a new package: $name ${rest%% *}")
+        problems+=("would install a new package not from the distribution's archive: $name ${rest%% *}")
       fi ;;
     Remv) problems+=("would remove $name") ;;
   esac
@@ -291,6 +309,12 @@ say "Will upgrade ${#upg_names[@]} package(s):"
 for i in "${!upg_names[@]}"; do
   printf '    %-40s %s -> %s\n' "${upg_names[$i]}" "${upg_old[$i]}" "${upg_new[$i]}"
 done
+if [ "${#new_names[@]}" -gt 0 ]; then
+  say "Will also install ${#new_names[@]} new package(s) they need, from the distribution's archive:"
+  for i in "${!new_names[@]}"; do
+    printf '    %-40s %s\n' "${new_names[$i]}" "${new_vers[$i]}"
+  done
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Services and config, before
